@@ -24,7 +24,7 @@ LOCATION_ALIASES = {
     "Library Group Room (Grup Odasi)": [r"group room", r"grup odasi", r"grup odası", r"study room in the library"],
     "Cafeteria (Yemekhane)": [r"cafeteria", r"yemekhane", r"dining hall"],
     "Empty Classroom (Bos Sinif)": [r"classroom", r"bos sinif", r"boş sınıf", r"empty class"],
-    "Study Area (Calisma Alani)": [r"study area", r"calisma alani", r"çalışma alanı"],
+    "Study Area (Calisma Alani)": [r"study area", r"calisma alani", r"çalışma alanı", r"steel building", r"celik bina", r"çelik bina", r"study lounge"],
     "Library (Kutuphane)": [r"library", r"kutuphane", r"kütüphane"],
 }
 SLOT_ALIASES = {
@@ -73,10 +73,10 @@ def parse_intent(message: str) -> dict:
     metric = None
     for key, pat in [
         ("noise", r"quietest|loudest|noisiest|noise|\bdb\b|decibel|sound"),
-        ("light", r"brightest|darkest|light|lux|dim|bright"),
+        ("light", r"brightest|darkest|\blight|\blux\b|\bdim(mest|mer)?\b|\bbright"),
         ("power", r"socket|outlet|plug|charg|power"),
         ("vent", r"ventilat|fresh air|airy|stuffy"),
-        ("occupancy", r"crowd|busy|occupan|empty|free seat|bags"),
+        ("occupancy", r"crowd|busy|occupan|empty|free seat|\bbags?\b"),
         ("method", r"how (do|does|is|are).*(score|rank|calculat|work)|formula|weight|method|en 12464"),
         ("dataset", r"what data|which data|dataset|how many (records|measurements)|what did you measure|sensor"),
     ]:
@@ -100,7 +100,7 @@ def retrieve(intent: dict) -> tuple[list[dict], dict | None]:
     if intent["slots"]:
         rows = [r for r in rows if r["time_slot"] in intent["slots"]]
     rec = None
-    if intent["modes"] or intent["group_size"] or not intent["locations"]:
+    if not is_unrecognized(intent) and (intent["modes"] or intent["group_size"] or not intent["locations"]):
         slot = intent["slots"][0] if intent["slots"] else None
         mode = intent["modes"][0] if intent["modes"] else "Quiet Individual"
         size = max(1, min(100, intent["group_size"] or 1))
@@ -115,8 +115,19 @@ def retrieve(intent: dict) -> tuple[list[dict], dict | None]:
 
 
 # ---------------- deterministic, SQL-grounded responder ----------------
+HELP_TEXT = ("I can answer questions about the 5 measured AGU spaces (Cafeteria, Empty Classroom, Study Area, Library, "
+             "Library Group Room) at Late Morning, Midday or Evening. Try: 'Best quiet place in the evening?'")
+
+
+def is_unrecognized(intent: dict) -> bool:
+    """No location, time slot, study mode, group size or metric was recognised (off-topic or unclear message)."""
+    return not (intent["locations"] or intent["slots"] or intent["modes"] or intent["group_size"] or intent["metric"])
+
+
 def deterministic_answer(intent: dict, rows: list[dict], rec: dict | None) -> tuple[str, list[str]]:
     ids: list[str] = []
+    if is_unrecognized(intent):
+        return HELP_TEXT, ids
     metric = intent["metric"]
     all_rows = database.all_measurements()
 
@@ -134,7 +145,7 @@ def deterministic_answer(intent: dict, rows: list[dict], rec: dict | None) -> tu
         return (
             f"The SQLite database holds {len(all_rows)} real field measurements: 5 AGU locations x 3 time slots "
             "(Late Morning 11:40-11:55, Midday 14:13-14:37, Evening 17:01-17:23). Each record has area, chairs, power "
-            "sockets, whether group talk is allowed, light (Android lux meter, or exposure-formula estimates for the 4 "
+            "sockets, whether group talk is allowed, light (Android lux meter, or exposure-formula estimates for the 5 "
             "morning readings), noise in dB-A (two unreset morning Leq values calibrated from 30 s trends), a 1-5 "
             "ventilation rating, estimated occupancy and field notes. Temperature and Wi-Fi were not measured."
         ), ids
@@ -198,8 +209,7 @@ def deterministic_answer(intent: dict, rows: list[dict], rec: dict | None) -> tu
     ids = [r["record_id"] for r in rows]
     if rows:
         return "Here is what was measured:\n" + "\n".join(_fmt_rec(r) + f" - note: {r['field_notes']}" for r in rows), ids
-    return ("I can answer questions about the 5 measured AGU spaces (Cafeteria, Empty Classroom, Study Area, Library, "
-            "Library Group Room) at Late Morning, Midday or Evening. Try: 'Best quiet place in the evening?'"), ids
+    return HELP_TEXT, ids
 
 
 # ---------------- optional LLM generation ----------------

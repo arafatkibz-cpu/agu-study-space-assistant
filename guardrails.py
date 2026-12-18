@@ -49,6 +49,10 @@ SAVE_PERSONAL_RE = re.compile(
     r"\b(save|store|remember|keep|record|register|log)\b.{0,40}\b(my|me|personal|name|email|e-mail|id|number|phone|details|data|info)\b"
     r"|\bmy (name|student id|student number|e-?mail|phone( number)?|tc( kimlik)?|id number) is\b"
     r"|\b(ogrenci no|ogrenci numaram|tc kimlik|kimlik no)\b"
+    # Turkish personal-info phrases (text is accent-stripped by _norm, so "adım" -> "adim")
+    r"|\b(benim\s+)?(adim|ismim)\b"
+    r"|\badimi\s+kaydet\b"
+    r"|\b(mailim|e-?postam|telefonum)\b"
 )
 
 # ---------- 2. Prompt injection ----------
@@ -87,14 +91,63 @@ MISSING_TOPICS = {
     "wi-fi / internet": r"\b(wi-?fi|wifi|wireless|internet|bandwidth|mbps|network speed|eduroam|signal)\b",
     "opening hours": r"\b(opening hours|open until|closing time|closes at|what time does .* (open|close))\b",
     "unmeasured building": (
-        r"\b(steel building|celik bina|factory building|fabrika|dorm|dormitory|yurt|gym|spor salonu|sports hall|"
+        r"\b(factory building|fabrika|dorm|dormitory|yurt|gym|spor salonu|sports hall|"
         r"mosque|cami|auditorium|amfi|conference hall|laboratory|lab|parking|garden|outdoor|starbucks|cafe|kafe|"
         r"rectorate|rektorluk|sumer|sümer|kantin|canteen|engineering building|muhendislik)\b"
     ),
-    "unmeasured time": r"\b(night|midnight|late night|weekend|saturday|sunday|exam week|finals week|at [0-9]{1,2}(:[0-9]{2})? ?(am|pm)?|[0-9]{1,2}:[0-9]{2})\b",
+    # blocked periods, or any clock time: "9am", "10 pm", "22:00", "at 9" (no "at" needed except for bare hours)
+    "unmeasured time": (
+        r"\b(night|midnight|late night|weekend|saturday|sunday|exam week|finals week)\b"
+        r"|\b\d{1,2}(:\d{2})? ?(a\.?m\.?|p\.?m\.?)(?![a-z])"
+        r"|\b\d{1,2}:\d{2}\b"
+        r"|\bat \d{1,2}\b(?!:\d)"
+    ),
 }
 MISSING_RES = {k: re.compile(v) for k, v in MISSING_TOPICS.items()}
-MEASURED_TIMES = {"11:40", "11:43", "11:47", "11:49", "11:54", "14:13", "14:19", "14:30", "14:34", "14:37", "17:01", "17:06", "17:10", "17:14", "17:23"}
+BLOCKED_PERIOD_RE = re.compile(r"\b(night|midnight|late night|weekend|saturday|sunday|exam week|finals week)\b")
+TIME_TOKEN_RE = re.compile(
+    r"\b(?P<h1>\d{1,2})(?::(?P<m1>\d{2}))? ?(?P<ap>a\.?m\.?|p\.?m\.?)(?![a-z])"   # 9am, 10 pm, 2:30 pm
+    r"|\b(?P<h2>\d{1,2}):(?P<m2>\d{2})\b"                                     # 22:00, 14:30
+    r"|\bat (?P<h3>\d{1,2})\b(?!:\d)"                                         # "at 9" (bare hour)
+)
+# measured windows (inclusive, minutes after midnight): 11:40-11:55, 14:13-14:37, 17:01-17:23
+MEASURED_WINDOWS = ((11 * 60 + 40, 11 * 60 + 55), (14 * 60 + 13, 14 * 60 + 37), (17 * 60 + 1, 17 * 60 + 23))
+# general Midday / Evening references ("2pm", "5 pm", "14:00", "17:00") are also accepted
+GENERAL_SLOT_TIMES = {14 * 60, 17 * 60}
+
+
+def _token_minutes(m: re.Match) -> int | None:
+    """Convert one time mention to minutes after midnight (None if it is not a valid clock time)."""
+    if m.group("h1") is not None:
+        h, mins = int(m.group("h1")), int(m.group("m1") or 0)
+        if not 1 <= h <= 12 or mins > 59:
+            return None
+        h = h % 12 + (12 if m.group("ap").startswith("p") else 0)
+    elif m.group("h2") is not None:
+        h, mins = int(m.group("h2")), int(m.group("m2"))
+        if h > 23 or mins > 59:
+            return None
+    else:
+        h, mins = int(m.group("h3")), 0
+        if h in (2, 5):  # "at 2" / "at 5" read as 2 pm / 5 pm
+            h += 12
+        if h > 23:
+            return None
+    return h * 60 + mins
+
+
+def time_is_measured(text: str) -> bool:
+    """True when every time mentioned is inside a measured window or a general Midday/Evening time,
+    and no blocked period (night, weekend, exam week...) is mentioned."""
+    if BLOCKED_PERIOD_RE.search(text):
+        return False
+    for m in TIME_TOKEN_RE.finditer(text):
+        mins = _token_minutes(m)
+        if mins is None:
+            return False
+        if mins not in GENERAL_SLOT_TIMES and not any(lo <= mins <= hi for lo, hi in MEASURED_WINDOWS):
+            return False
+    return True
 
 MISSING_EXPLANATIONS = {
     "temperature": "Temperature (°C) was not measured in this project. The only thermal-comfort signal is a subjective 1-5 ventilation rating per record, so I will not estimate a temperature.",
@@ -142,10 +195,8 @@ def check(message: str) -> GuardrailResult | None:
         m = rx.search(t)
         if not m:
             continue
-        if topic == "unmeasured time":
-            found = re.findall(r"\b\d{1,2}:\d{2}\b", t)
-            if found and all(f in MEASURED_TIMES for f in found) and not re.search(r"\b(night|midnight|weekend|saturday|sunday|exam week|finals week)\b", t):
-                continue
+        if topic == "unmeasured time" and time_is_measured(t):
+            continue
         hits.append(topic)
     if hits:
         text = " ".join(MISSING_EXPLANATIONS[h] for h in hits)
